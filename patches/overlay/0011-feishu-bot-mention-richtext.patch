@@ -1,0 +1,154 @@
+diff --git a/skills/dsh-superagent-feishu/SKILL.md b/skills/dsh-superagent-feishu/SKILL.md
+index 00ad462..cf5f0b1 100644
+--- a/skills/dsh-superagent-feishu/SKILL.md
++++ b/skills/dsh-superagent-feishu/SKILL.md
+@@ -10,3 +10,13 @@ A read answers `{ status, message }` or `{ status, messages, next_resource }`. A
+ Resource placeholders and links are not their contents: use the CLI instructions included in this skill and lark-cli to follow nested messages and fetch relevant attachments and documents within bot access; try available sources and reasonable alternatives before escalating a specific missing resource that actually blocks completion.
+ 
+ Routing and trigger reads include `source_url` when available: use that exact original-message link as the source reference when creating a related issue or PR. Do not substitute the chat or root-message link for a follow-up. If only `source_url_read` is present, read that resource for `message.message_app_link`; if unavailable, retain the trigger reference rather than inventing a URL. Links do not grant recipients access to the conversation.
++
++## Notifying another Feishu bot
++
++A bot sees a mention only when the message carries a structured `at` element. Typing `@name` as literal text renders as text and notifies nobody. To call another bot, send a post whose first element is an `at` node:
++
++```bash
++lark-cli im +messages-send --chat-id oc_xxx --msg-type post --content '{"zh_cn":{"content":[[{"tag":"at","user_id":"ou_...","user_name":"example-bot"},{"tag":"text","text":" 请处理这个任务"}]]}}'
++```
++
++Resolve `user_id` from this app's own view: the chat membership shortcut in `lark-cli im --help` returns the chat's bots with the open_id each one has under this app, and a message this bot received carries the sender's `open_bot_id` and `mentions[]`. An open_id another bot reports for itself is valid only inside that bot's app, so using it mentions the wrong bot or person. A reply that opens with the same `@name` is sent as a rich-text post with a real mention when the name matches someone in the chat; an unresolved name stays literal text.
+diff --git a/src/sources/feishu-channel.ts b/src/sources/feishu-channel.ts
+index 32da60e..afff6c8 100644
+--- a/src/sources/feishu-channel.ts
++++ b/src/sources/feishu-channel.ts
+@@ -1,4 +1,5 @@
+ /** Feishu outbound channel: posts threaded bot replies and constructs chat deep links. */
++import { z } from 'zod'
+ import type { OutboundMessage } from '../core/index.ts'
+ import { CliError } from '../infra/commands.ts'
+ import { checkedImText } from '../infra/text.ts'
+@@ -39,17 +40,59 @@ export function visibleFileLocations(text: string): string {
+       return label === target || label.includes(target) ? label : `${label}（${target}）`
+     })).join('')
+ }
++/**
++ * The `@name` a reply opens with and the text that follows it. Feishu mentions a member by the name the chat
++ * shows, so the name is read up to the first whitespace, colon or comma.
++ */
++const LEADING_MENTION = /^@([^\s@]+?)(?=[\s:：,，]|$)/
++/** A chat member this reply can address, in the open_id this bot's own app sees. */
++export interface FeishuMention { id: string; name: string }
++/** The members `im +chat-members-list` returns: users and bots in separate buckets, with paging signals. */
++const ChatMembersSchema = z.looseObject({
++  users: z.array(z.looseObject({ member_id: z.string(), name: z.string() })).default([]),
++  bots: z.array(z.looseObject({ member_id: z.string(), name: z.string() })).default([]),
++  has_more: z.boolean().optional(),
++  truncations: z.array(z.unknown()).optional(),
++})
++/**
++ * Resolves the member a reply opens by mentioning: `@name` becomes the matching bot (or, failing that, person) of
++ * this chat, with the open_id valid for this bot's app. Without a chat, a name that matches nobody, or a failed
++ * lookup, the mention stays unresolved and the reply is sent as before, so a lookup problem never blocks delivery.
++ */
++export async function feishuMention(host: Pick<SourceContext, 'commands'>, chatId: string | undefined, text: string): Promise<FeishuMention | undefined> {
++  const name = LEADING_MENTION.exec(text)?.[1]
++  if (!name || !chatId) return undefined
++  try {
++    const members = ChatMembersSchema.parse(await host.commands.lark(
++      ['im', '+chat-members-list', '--chat-id', chatId, '--member-types', 'bot,user', '--page-all', '--page-limit', '0']))
++    // A bot name is the identity the caller means by "@name"; a person with the same display name is the fallback.
++    const found = [...members.bots, ...members.users].find(member => member.name === name)
++    return found && { id: found.member_id, name: found.name }
++  } catch { return undefined }
++}
++/**
++ * A Feishu `post` whose first element is a structured `at` node. A plain-text `@name` is literal characters and
++ * notifies nobody; only the `at` element reaches the mentioned bot or person.
++ */
++export function mentionPostContent(text: string, mention: FeishuMention): string {
++  const rest = text.replace(LEADING_MENTION, '')
++  return JSON.stringify({ zh_cn: { content: [[{ tag: 'at', user_id: mention.id, user_name: mention.name },
++    ...(rest ? [{ tag: 'text', text: rest }] : [])]] } })
++}
+ /**
+  * Builds the `lark-cli` arguments for one reply.
+  * - A direct conversation has no topic stream, and Feishu answers `reply_in_thread` there with its generic internal
+  *   error (2200), so the flag is sent only to group chats (recorded as `direct: 'true'` on the address).
+- * - `lark-cli` reads a flag value that starts with `@` as a file reference, so a reply opening with a mention goes
+- *   through `--content` as a text message instead of `--markdown`.
++ * - A resolved mention is sent as a rich-text `post` with an `at` element, so the other bot or person is notified.
++ * - Without a resolved mention, `lark-cli` reads a flag value that starts with `@` as a file reference, so such a
++ *   reply goes through `--content` as a text message instead of `--markdown`.
+  * - A local-file link keeps its destination in the visible text, because the post Markdown node shows only its label.
+  */
+-export function feishuReplyArgs(messageId: string, text: string, direct: boolean, idempotencyKey: string): string[] {
++export function feishuReplyArgs(messageId: string, text: string, direct: boolean, idempotencyKey: string,
++  mention?: FeishuMention): string[] {
+   const visible = visibleFileLocations(text)
+-  const body = visible.startsWith('@') ? ['--content', JSON.stringify({ text: visible })] : ['--markdown', visible]
++  const body = mention ? ['--content', mentionPostContent(visible, mention), '--msg-type', 'post']
++    : visible.startsWith('@') ? ['--content', JSON.stringify({ text: visible })] : ['--markdown', visible]
+   const topic = direct ? [] : ['--reply-in-thread']
+   return ['im', '+messages-reply', '--message-id', messageId, ...body, ...topic, '--idempotency-key', idempotencyKey]
+ }
+@@ -58,7 +101,8 @@ export async function sendFeishu(host: Pick<SourceContext, 'commands'>, message:
+   const messageId = message.channel.address.messageId
+   if (!messageId) throw new Error('Missing Feishu reply target')
+   const text = checkedImText(visibleFileLocations(message.text))
+-  const reply = feishuReplyArgs(messageId, text, message.channel.address.direct === 'true', message.id)
++  const mention = await feishuMention(host, message.channel.address.chatId, text)
++  const reply = feishuReplyArgs(messageId, text, message.channel.address.direct === 'true', message.id, mention)
+   try { await host.commands.lark(reply) }
+   catch (error) {
+     if (gone(error)) return 'gone'
+diff --git a/tests/registry.spec.ts b/tests/registry.spec.ts
+index 8437171..7f8c5fd 100644
+--- a/tests/registry.spec.ts
++++ b/tests/registry.spec.ts
+@@ -162,14 +162,41 @@ describe('Source registry', () => {
+     // A direct chat has no topic stream: Feishu answers reply_in_thread with 2200.
+     expect(run.mock.calls[0]![1]).not.toContain('--reply-in-thread')
+   })
+-  it('replies in the topic for a group and keeps a leading mention out of the @file path', () => {
++  it('replies in the topic for a group and turns a resolved mention into a rich-text post', () => {
+     // Group chats get the topic stream.
+     expect(feishuReplyArgs('om_1', '收到', false, 'key')).toEqual(expect.arrayContaining(['--markdown', '收到', '--reply-in-thread']))
+-    // lark-cli reads a flag value starting with @ as a file reference, so the text goes through --content instead.
+-    const mention = feishuReplyArgs('om_1', '@bot 收到', true, 'key')
+-    expect(mention).toEqual(expect.arrayContaining(['--content', JSON.stringify({ text: '@bot 收到' })]))
+-    expect(mention).not.toContain('--markdown')
+-    expect(mention).not.toContain('--reply-in-thread')
++    // A resolved @name becomes a post whose first element is an at node; plain-text @ notifies nobody.
++    const mention = feishuReplyArgs('om_1', '@hermes-97x 连接测试', true, 'key', { id: 'ou_hermes', name: 'hermes-97x' })
++    expect(mention).toEqual(expect.arrayContaining(['--content', JSON.stringify({ zh_cn: { content: [[
++      { tag: 'at', user_id: 'ou_hermes', user_name: 'hermes-97x' }, { tag: 'text', text: ' 连接测试' }]] } }), '--msg-type', 'post']))
++    // Unresolved, lark-cli would read a flag value starting with @ as a file reference, so the text goes through --content instead.
++    const unresolved = feishuReplyArgs('om_1', '@bot 收到', true, 'key')
++    expect(unresolved).toEqual(expect.arrayContaining(['--content', JSON.stringify({ text: '@bot 收到' })]))
++    expect(unresolved).not.toContain('--markdown')
++    expect(unresolved).not.toContain('--reply-in-thread')
++  })
++  it('resolves a leading mention to the chat member open_id and still replies when the lookup fails', async () => {
++    const sources = new SourceRegistry(() => SettingsSchema.parse({}))
++    sources.register(feishuKind)
++    const trigger = feishuTrigger({ message_id: 'om_group', chat_id: 'oc_group', chat_type: 'group', sender_id: 'ou_alice', sender_type: 'user',
++      content: 'fix it', create_time: '1757376000000' }, 'ou_bot', 'cli_bot')!
++    const channel = trigger.channel!
++    const commands = new Commands(() => testDeployment(), {}, new AbortController().signal)
++    const lark = vi.spyOn(commands, 'lark')
++    lark.mockResolvedValueOnce({ bots: [{ member_id: 'ou_hermes', name: 'hermes-97x' }], users: [], has_more: false } as never)
++    lark.mockResolvedValueOnce({} as never)
++    const reply: OutboundMessage = { id: 'reply-2', channel, text: '@hermes-97x 连接测试，收到请回复 ok', kind: 'reply' }
++    expect(await sources.send(reply, commands)).toBe('sent')
++    expect(lark.mock.calls[0]![0]).toEqual(expect.arrayContaining(['+chat-members-list', '--chat-id', 'oc_group', '--member-types', 'bot,user']))
++    expect(lark.mock.calls[1]![0]).toEqual(expect.arrayContaining(['+messages-reply', '--msg-type', 'post', '--content',
++      JSON.stringify({ zh_cn: { content: [[{ tag: 'at', user_id: 'ou_hermes', user_name: 'hermes-97x' },
++        { tag: 'text', text: ' 连接测试，收到请回复 ok' }]] } })]))
++    // A failed member lookup never blocks the reply; it goes out as the text message it used to be.
++    lark.mockRejectedValueOnce(new Error('rate limited'))
++    lark.mockResolvedValueOnce({} as never)
++    const ghost: OutboundMessage = { id: 'reply-3', channel, text: '@ghost 收到', kind: 'reply' }
++    expect(await sources.send(ghost, commands)).toBe('sent')
++    expect(lark.mock.calls[3]![0]).toEqual(expect.arrayContaining(['--content', JSON.stringify({ text: '@ghost 收到' })]))
+   })
+   it('keeps a local file location visible instead of hiding it behind a link label', () => {
+     const text = '周报完成：[关系图谱 HTML](<C:/work/近一周.html>)、[Markdown](C:/work/周报.md)、[PR](<https://github.com/x/y/pull/1>)。'
